@@ -18,6 +18,16 @@ jobs:
         with: { path: ~/.android/debug.keystore, key: boox-debug-keystore }
       - run: git apply ../fork/boox.patch
         working-directory: anki
+      - name: Fix old Boox SDK dependencies
+        working-directory: anki
+        run: |
+          cat >> AnkiDroid/build.gradle.kts <<'EOF'
+
+          configurations.all {
+              exclude(group = "pub.devrel", module = "easypermissions")
+              resolutionStrategy.force("com.tencent:mmkv:1.3.14")
+          }
+          EOF
       - run: ./gradlew :AnkiDroid:assemblePlayDebug
         working-directory: anki
       - uses: actions/upload-artifact@v4
