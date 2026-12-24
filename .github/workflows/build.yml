@@ -2,7 +2,7 @@ name: Build AnkiDroid for Boox
 on:
   workflow_dispatch:
   push:
-    paths: [boox.patch, .github/workflows/build.yml]
+    paths: [boox.patch, debug.keystore, .github/workflows/build.yml]
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -13,29 +13,13 @@ jobs:
         with: { repository: ankidroid/Anki-Android, ref: a3e1431a880a3ae85a2db1891e6590355ebeee2c, path: anki }
       - uses: actions/setup-java@v4
         with: { distribution: jetbrains, java-version: "21" }
-      # keep the same signing key so new builds install over old ones
-      - uses: actions/cache@v4
-        with: { path: ~/.android/debug.keystore, key: boox-debug-keystore }
+      # your own fixed signing key, so every new build installs over the last one
+      - run: mkdir -p ~/.android && cp fork/debug.keystore ~/.android/debug.keystore
       - run: git apply ../fork/boox.patch
         working-directory: anki
-      - name: Fix old Boox SDK dependencies
-        working-directory: anki
-        run: |
-          cat >> AnkiDroid/build.gradle.kts <<'EOF'
-
-          configurations.all {
-              exclude(group = "pub.devrel", module = "easypermissions")
-              resolutionStrategy.force("com.tencent:mmkv:1.3.14")
-          }
-          EOF
-      - name: Fix compiler warnings
-        working-directory: anki/AnkiDroid/src/main/java/com/ichi2/anki
-        run: |
-          sed -i 's/brush!!\./brush./g' BooxPen.kt
-          sed -i 's/\bev\b/event/g' AnkiActivity.kt
-      - run: ./gradlew :AnkiDroid:assemblePlayDebug
+      - run: ./gradlew :AnkiDroid:assembleFullDebug
         working-directory: anki
       - uses: actions/upload-artifact@v4
         with:
           name: ankidroid-boox-apk
-          path: anki/AnkiDroid/build/outputs/apk/play/debug/*.apk
+          path: anki/AnkiDroid/build/outputs/apk/full/debug/*.apk
