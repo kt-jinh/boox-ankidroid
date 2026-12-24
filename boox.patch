@@ -1,5 +1,5 @@
 diff --git a/AnkiDroid/build.gradle.kts b/AnkiDroid/build.gradle.kts
-index 1dabc8a..34f2bc9 100644
+index 1dabc8a..7fbf1fb 100644
 --- a/AnkiDroid/build.gradle.kts
 +++ b/AnkiDroid/build.gradle.kts
 @@ -35,6 +35,10 @@ repositories {
@@ -36,8 +36,17 @@ index 1dabc8a..34f2bc9 100644
      implementation(libs.androidx.work.runtime)
      lintChecks(project(":lint-rules"))
      coreLibraryDesugaring(libs.desugar.jdk.libs.nio)
+@@ -907,3 +920,8 @@ dependencies {
+     // an "unresolved" warning, which is treated as an error due to allWarningsAsErrors
+     testFixturesImplementation(libs.kotlinx.coroutines.core)
+ }
++
++configurations.all {
++    exclude(group = "pub.devrel", module = "easypermissions")
++    resolutionStrategy.force("com.tencent:mmkv:1.3.14")
++}
 diff --git a/AnkiDroid/src/main/java/com/ichi2/anki/AnkiActivity.kt b/AnkiDroid/src/main/java/com/ichi2/anki/AnkiActivity.kt
-index 994d219..3371879 100644
+index 994d219..8fd6496 100644
 --- a/AnkiDroid/src/main/java/com/ichi2/anki/AnkiActivity.kt
 +++ b/AnkiDroid/src/main/java/com/ichi2/anki/AnkiActivity.kt
 @@ -4,6 +4,8 @@
@@ -53,11 +62,11 @@ index 994d219..3371879 100644
              }
          }
  
-+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-+        if (ev.actionMasked != MotionEvent.ACTION_MOVE || ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
-+            BooxPen.onTouch(ev)
++    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
++        if (event.actionMasked != MotionEvent.ACTION_MOVE || event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
++            BooxPen.onTouch(event)
 +        }
-+        return super.dispatchTouchEvent(ev)
++        return super.dispatchTouchEvent(event)
 +    }
 +
 +    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -70,10 +79,10 @@ index 994d219..3371879 100644
          Themes.updateCurrentTheme(base)
 diff --git a/AnkiDroid/src/main/java/com/ichi2/anki/BooxPen.kt b/AnkiDroid/src/main/java/com/ichi2/anki/BooxPen.kt
 new file mode 100644
-index 0000000..4f4d93a
+index 0000000..fe14875
 --- /dev/null
 +++ b/AnkiDroid/src/main/java/com/ichi2/anki/BooxPen.kt
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,367 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +package com.ichi2.anki
 +
@@ -85,10 +94,12 @@ index 0000000..4f4d93a
 +import android.view.View
 +import android.view.ViewGroup
 +import android.view.ViewTreeObserver
++import android.webkit.WebView
 +import com.onyx.android.sdk.data.note.TouchPoint
 +import com.onyx.android.sdk.pen.RawInputCallback
 +import com.onyx.android.sdk.pen.TouchHelper
 +import com.onyx.android.sdk.pen.data.TouchPointList
++import org.json.JSONArray
 +import org.lsposed.hiddenapibypass.HiddenApiBypass
 +import timber.log.Timber
 +
@@ -115,11 +126,20 @@ index 0000000..4f4d93a
 +    private var excluded = emptyList<Rect>()
 +    private var appliedStyle: Style? = null
 +
++    /** interactive elements of the card, in the coordinates of [view] */
++    private var cardControls = emptyList<Rect>()
++    private var lastScan = 0L
++
++    /** the card receiving the current pen gesture, when it started on an interactive element */
++    private var pressing: WebView? = null
++
 +    private val resume = Runnable {
 +        paused = false
++        scanCard()
 +        sync()
 +    }
 +    private val preDraw = ViewTreeObserver.OnPreDrawListener {
++        scheduleScan()
 +        sync()
 +        true
 +    }
@@ -136,8 +156,92 @@ index 0000000..4f4d93a
 +        override fun onRawErasingTouchPointListReceived(list: TouchPointList) = replay(list, erase = true)
 +    }
 +
-+    /** @return true if the firmware owns this event, so the view must not draw it a second time */
-+    fun consumes(event: MotionEvent): Boolean = !replaying && enabled && event.isPen()
++    /** @return true if the whiteboard must not draw this event */
++    fun consumes(event: MotionEvent): Boolean {
++        if (replaying || !event.isPen()) return false
++        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
++            val x = event.x.toInt()
++            val y = event.y.toInt()
++            pressing = if (cardControls.any { it.contains(x, y) }) findCard() else null
++        }
++        val card = pressing ?: return enabled
++        forward(event, card)
++        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
++            pressing = null
++            // the press may have revealed or moved something
++            refresh()
++        }
++        return true
++    }
++
++    private fun forward(event: MotionEvent, card: WebView) {
++        val from = IntArray(2).also { view.getLocationInWindow(it) }
++        val to = IntArray(2).also { card.getLocationInWindow(it) }
++        val copy = MotionEvent.obtain(event)
++        copy.offsetLocation((from[0] - to[0]).toFloat(), (from[1] - to[1]).toFloat())
++        card.dispatchTouchEvent(copy)
++        copy.recycle()
++    }
++
++    private fun findCard(): WebView? {
++        var best: WebView? = null
++
++        fun visit(v: View) {
++            if (v.visibility != View.VISIBLE) return
++            if (v is WebView && v.width * v.height > (best?.let { it.width * it.height } ?: 0)) best = v
++            if (v is ViewGroup) for (i in 0 until v.childCount) visit(v.getChildAt(i))
++        }
++        visit(view.rootView)
++        return best
++    }
++
++    private var scanQueued = false
++    private val scan = Runnable {
++        scanQueued = false
++        scanCard()
++    }
++
++    /** Asks the card where its links, buttons, inputs etc. are */
++    private fun scanCard() {
++        lastScan = SystemClock.uptimeMillis()
++        val card = findCard() ?: return
++        card.evaluateJavascript(FIND_CONTROLS) { json ->
++            val found = toViewRects(json, card)
++            if (found != cardControls) {
++                cardControls = found
++                view.post { sync() }
++            }
++        }
++    }
++
++    private fun toViewRects(json: String, card: WebView): List<Rect> {
++        val array = try {
++            JSONArray(json)
++        } catch (e: Exception) {
++            Timber.d(e, "no card controls")
++            return emptyList()
++        }
++        val from = IntArray(2).also { view.getLocationInWindow(it) }
++        val to = IntArray(2).also { card.getLocationInWindow(it) }
++        val dx = to[0] - from[0]
++        val dy = to[1] - from[1]
++        return (0 until array.length()).map { i ->
++            val r = array.getJSONArray(i)
++            Rect(
++                dx + (r.getDouble(0) * card.width).toInt(),
++                dy + (r.getDouble(1) * card.height).toInt(),
++                dx + (r.getDouble(2) * card.width).toInt(),
++                dy + (r.getDouble(3) * card.height).toInt(),
++            )
++        }
++    }
++
++    private fun scheduleScan() {
++        if (scanQueued) return
++        scanQueued = true
++        val wait = (lastScan + SCAN_MS - SystemClock.uptimeMillis()).coerceAtLeast(0L)
++        view.postDelayed(scan, wait)
++    }
 +
 +    private fun replay(list: TouchPointList, erase: Boolean) {
 +        val points = list.points?.map { it.x to it.y } ?: return
@@ -201,9 +305,9 @@ index 0000000..4f4d93a
 +        }
 +        try {
 +            val newLimit = Rect().also { view.getLocalVisibleRect(it) }
-+            val newExcluded = findControls(newLimit)
++            val newExcluded = findControls(newLimit) + cardControls
 +            val pen = helper ?: TouchHelper.create(view, callback).also {
-+                it.setStrokeWidth(brush!!.width).setLimitRect(newLimit, newExcluded).openRawDrawing()
++                it.setStrokeWidth(brush.width).setLimitRect(newLimit, newExcluded).openRawDrawing()
 +                it.setStrokeStyle(TouchHelper.STROKE_STYLE_PENCIL)
 +                helper = it
 +                limit = newLimit
@@ -215,7 +319,7 @@ index 0000000..4f4d93a
 +                limit = newLimit
 +                excluded = newExcluded
 +                appliedStyle = brush
-+                pen.setStrokeWidth(brush!!.width).setLimitRect(limit, excluded)
++                pen.setStrokeWidth(brush.width).setLimitRect(limit, excluded)
 +                pen.setStrokeColor(brush.color)
 +            }
 +            if (!enabled) {
@@ -285,6 +389,8 @@ index 0000000..4f4d93a
 +        view.viewTreeObserver.removeOnPreDrawListener(preDraw)
 +        view.viewTreeObserver.removeOnWindowFocusChangeListener(focus)
 +        view.removeCallbacks(resume)
++        view.removeCallbacks(scan)
++        scanQueued = false
 +        helper?.closeRawDrawing()
 +        helper = null
 +        enabled = false
@@ -294,6 +400,31 @@ index 0000000..4f4d93a
 +
 +    companion object {
 +        private const val REFRESH_MS = 600L
++        private const val SCAN_MS = 500L
++
++        // positions as fractions of the visible page, so zoom and density don't matter
++        private const val FIND_CONTROLS = """
++            (function () {
++              var vv = window.visualViewport;
++              var known = 'a[href],button,input,select,textarea,label,summary,audio,video,[onclick],' +
++                '[role=button],.replay-button,.soundLink,.hint,.tappable';
++              var out = [];
++              document.querySelectorAll('body *').forEach(function (el) {
++                var hit = el.matches(known) || (getComputedStyle(el).cursor === 'pointer' &&
++                  getComputedStyle(el.parentElement).cursor !== 'pointer');
++                if (!hit) return;
++                Array.prototype.forEach.call(el.getClientRects(), function (r) {
++                  var l = (r.left - vv.offsetLeft) / vv.width, t = (r.top - vv.offsetTop) / vv.height;
++                  var w = r.width / vv.width, h = r.height / vv.height;
++                  // huge click targets are backgrounds: keep those writable
++                  if (w > 0 && h > 0 && w * h < 0.25 && l < 1 && t < 1 && l + w > 0 && t + h > 0) {
++                    out.push([l, t, l + w, t + h]);
++                  }
++                });
++              });
++              return out;
++            })()
++        """
 +        private val instances = mutableSetOf<BooxPen>()
 +        private val isBoox = Build.MANUFACTURER.equals("ONYX", ignoreCase = true)
 +
