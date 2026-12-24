@@ -1,0 +1,26 @@
+name: Build AnkiDroid for Boox
+on:
+  workflow_dispatch:
+  push:
+    paths: [boox.patch, .github/workflows/build.yml]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: fork }
+      - uses: actions/checkout@v4
+        with: { repository: ankidroid/Anki-Android, ref: a3e1431a880a3ae85a2db1891e6590355ebeee2c, path: anki }
+      - uses: actions/setup-java@v4
+        with: { distribution: jetbrains, java-version: "21" }
+      # keep the same signing key so new builds install over old ones
+      - uses: actions/cache@v4
+        with: { path: ~/.android/debug.keystore, key: boox-debug-keystore }
+      - run: git apply ../fork/boox.patch
+        working-directory: anki
+      - run: ./gradlew :AnkiDroid:assemblePlayDebug
+        working-directory: anki
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ankidroid-boox-apk
+          path: anki/AnkiDroid/build/outputs/apk/play/debug/*.apk
