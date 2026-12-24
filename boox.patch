@@ -1,0 +1,401 @@
+diff --git a/AnkiDroid/build.gradle.kts b/AnkiDroid/build.gradle.kts
+index 1dabc8a..34f2bc9 100644
+--- a/AnkiDroid/build.gradle.kts
++++ b/AnkiDroid/build.gradle.kts
+@@ -35,6 +35,10 @@ repositories {
+     google()
+     mavenCentral()
+     maven { url = uri("https://jitpack.io") }
++    maven {
++        url = uri("https://repo.boox.com/repository/maven-public/")
++        content { includeGroup("com.onyx.android.sdk") }
++    }
+ }
+ 
+ keeper {
+@@ -368,6 +372,9 @@ android {
+         resources {
+             excludes += listOf("META-INF/DEPENDENCIES")
+         }
++        jniLibs {
++            pickFirsts += "lib/*/libc++_shared.so"
++        }
+     }
+ }
+ 
+@@ -738,6 +745,12 @@ configurations.matching { it.name.endsWith("CompileClasspath") || it.name.endsWi
+ 
+ dependencies {
+     api(project(":api"))
++    listOf(
++        "com.onyx.android.sdk:onyxsdk-pen:1.5.8",
++        "com.onyx.android.sdk:onyxsdk-device:1.3.6",
++        "com.onyx.android.sdk:onyxsdk-base:1.8.9",
++    ).forEach { implementation(it) { exclude(group = "com.android.support") } }
++    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.1")
+     implementation(libs.androidx.work.runtime)
+     lintChecks(project(":lint-rules"))
+     coreLibraryDesugaring(libs.desugar.jdk.libs.nio)
+diff --git a/AnkiDroid/src/main/java/com/ichi2/anki/AnkiActivity.kt b/AnkiDroid/src/main/java/com/ichi2/anki/AnkiActivity.kt
+index 994d219..3371879 100644
+--- a/AnkiDroid/src/main/java/com/ichi2/anki/AnkiActivity.kt
++++ b/AnkiDroid/src/main/java/com/ichi2/anki/AnkiActivity.kt
+@@ -4,6 +4,8 @@
+ 
+ package com.ichi2.anki
+ 
++import android.view.MotionEvent
++import android.view.KeyEvent
+ import android.app.NotificationManager
+ import android.app.PendingIntent
+ import android.content.ActivityNotFoundException
+@@ -158,6 +160,18 @@ open class AnkiActivity(
+             }
+         }
+ 
++    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
++        if (ev.actionMasked != MotionEvent.ACTION_MOVE || ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
++            BooxPen.onTouch(ev)
++        }
++        return super.dispatchTouchEvent(ev)
++    }
++
++    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
++        BooxPen.onKey()
++        return super.dispatchKeyEvent(event)
++    }
++
+     override fun attachBaseContext(newBase: Context) {
+         val base = AnkiDroidApp.wrapForActiveProfile(newBase)
+         Themes.updateCurrentTheme(base)
+diff --git a/AnkiDroid/src/main/java/com/ichi2/anki/BooxPen.kt b/AnkiDroid/src/main/java/com/ichi2/anki/BooxPen.kt
+new file mode 100644
+index 0000000..4f4d93a
+--- /dev/null
++++ b/AnkiDroid/src/main/java/com/ichi2/anki/BooxPen.kt
+@@ -0,0 +1,245 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package com.ichi2.anki
++
++import android.graphics.Rect
++import android.os.Build
++import android.os.SystemClock
++import android.view.InputDevice
++import android.view.MotionEvent
++import android.view.View
++import android.view.ViewGroup
++import android.view.ViewTreeObserver
++import com.onyx.android.sdk.data.note.TouchPoint
++import com.onyx.android.sdk.pen.RawInputCallback
++import com.onyx.android.sdk.pen.TouchHelper
++import com.onyx.android.sdk.pen.data.TouchPointList
++import org.lsposed.hiddenapibypass.HiddenApiBypass
++import timber.log.Timber
++
++/**
++ * Low latency ink on Boox devices. The e-ink firmware paints the live stroke; when the pen lifts,
++ * the stroke is replayed into the normal whiteboard code, so undo, erasing and saving still work.
++ *
++ * @param style the current brush, or null when the firmware should not ink (eraser selected)
++ * @param sink the whiteboard's own touch handler
++ */
++class BooxPen private constructor(
++    private val view: View,
++    private val style: () -> Style?,
++    private val sink: (MotionEvent) -> Unit,
++) {
++    data class Style(val color: Int, val width: Float)
++
++    private var helper: TouchHelper? = null
++    private var enabled = false
++    private var paused = false
++    private var penDown = false
++    private var replaying = false
++    private var limit = Rect()
++    private var excluded = emptyList<Rect>()
++    private var appliedStyle: Style? = null
++
++    private val resume = Runnable {
++        paused = false
++        sync()
++    }
++    private val preDraw = ViewTreeObserver.OnPreDrawListener {
++        sync()
++        true
++    }
++    private val focus = ViewTreeObserver.OnWindowFocusChangeListener { sync() }
++
++    private val callback = object : RawInputCallback() {
++        override fun onBeginRawDrawing(b: Boolean, p: TouchPoint) { penDown = true }
++        override fun onEndRawDrawing(b: Boolean, p: TouchPoint) { penDown = false }
++        override fun onRawDrawingTouchPointMoveReceived(p: TouchPoint) {}
++        override fun onRawDrawingTouchPointListReceived(list: TouchPointList) = replay(list, erase = false)
++        override fun onBeginRawErasing(b: Boolean, p: TouchPoint) { penDown = true }
++        override fun onEndRawErasing(b: Boolean, p: TouchPoint) { penDown = false }
++        override fun onRawErasingTouchPointMoveReceived(p: TouchPoint) {}
++        override fun onRawErasingTouchPointListReceived(list: TouchPointList) = replay(list, erase = true)
++    }
++
++    /** @return true if the firmware owns this event, so the view must not draw it a second time */
++    fun consumes(event: MotionEvent): Boolean = !replaying && enabled && event.isPen()
++
++    private fun replay(list: TouchPointList, erase: Boolean) {
++        val points = list.points?.map { it.x to it.y } ?: return
++        if (points.isEmpty()) return
++        view.post {
++            val start = SystemClock.uptimeMillis()
++            replaying = true
++            try {
++                send(start, MotionEvent.ACTION_DOWN, points.first(), erase)
++                points.drop(1).forEach { send(start, MotionEvent.ACTION_MOVE, it, erase) }
++                send(start, MotionEvent.ACTION_UP, points.last(), erase)
++            } finally {
++                replaying = false
++            }
++            // pen ink is already on screen; erasures need a real redraw
++            if (erase) refresh()
++        }
++    }
++
++    private fun send(start: Long, action: Int, point: Pair<Float, Float>, erase: Boolean) {
++        val properties = MotionEvent.PointerProperties().apply {
++            id = 0
++            toolType = if (erase) MotionEvent.TOOL_TYPE_ERASER else MotionEvent.TOOL_TYPE_STYLUS
++        }
++        val coords = MotionEvent.PointerCoords().apply {
++            x = point.first
++            y = point.second
++            pressure = 1f
++            size = 1f
++        }
++        // both whiteboards treat "primary stylus button held" as erasing
++        val buttons = if (erase && action != MotionEvent.ACTION_UP) MotionEvent.BUTTON_STYLUS_PRIMARY else 0
++        val event = MotionEvent.obtain(
++            start, SystemClock.uptimeMillis(), action, 1, arrayOf(properties), arrayOf(coords),
++            0, buttons, 1f, 1f, 0, 0, InputDevice.SOURCE_STYLUS, 0,
++        )
++        sink(event)
++        event.recycle()
++    }
++
++    /** Release the screen briefly so Android can redraw (buttons, undo, new card, scrolling) */
++    private fun refresh() {
++        paused = true
++        sync()
++        view.invalidate()
++        view.removeCallbacks(resume)
++        view.postDelayed(resume, REFRESH_MS)
++    }
++
++    private fun sync() {
++        val brush = style()
++        val want = !paused && brush != null && view.isAttachedToWindow && view.isShown &&
++            view.hasWindowFocus() && view.width > 0 && view.height > 0
++        if (!want) {
++            if (enabled) {
++                helper?.setRawDrawingEnabled(false)
++                enabled = false
++                view.invalidate()
++            }
++            return
++        }
++        try {
++            val newLimit = Rect().also { view.getLocalVisibleRect(it) }
++            val newExcluded = findControls(newLimit)
++            val pen = helper ?: TouchHelper.create(view, callback).also {
++                it.setStrokeWidth(brush!!.width).setLimitRect(newLimit, newExcluded).openRawDrawing()
++                it.setStrokeStyle(TouchHelper.STROKE_STYLE_PENCIL)
++                helper = it
++                limit = newLimit
++                excluded = newExcluded
++            }
++            if (newLimit != limit || newExcluded != excluded || brush != appliedStyle) {
++                pen.setRawDrawingEnabled(false)
++                enabled = false
++                limit = newLimit
++                excluded = newExcluded
++                appliedStyle = brush
++                pen.setStrokeWidth(brush!!.width).setLimitRect(limit, excluded)
++                pen.setStrokeColor(brush.color)
++            }
++            if (!enabled) {
++                pen.setRawDrawingEnabled(true)
++                enabled = true
++            }
++        } catch (e: Throwable) {
++            Timber.w(e, "Boox raw drawing unavailable")
++            enabled = false
++        }
++    }
++
++    /** Areas covered by buttons and toolbars: the pen presses these and never inks them */
++    private fun findControls(canvas: Rect): List<Rect> {
++        val result = mutableListOf<Rect>()
++        val origin = IntArray(2).also { view.getLocationInWindow(it) }
++        val position = IntArray(2)
++
++        fun visit(v: View) {
++            if (v === view || v.visibility != View.VISIBLE) return
++            val name = v.javaClass.name
++            val isControl = v.isClickable || v.isLongClickable || v.id == R.id.whiteboard_editor ||
++                name.endsWith("WhiteboardToolbar") || name.contains("Snackbar")
++            if (isControl && v.width > 0) {
++                v.getLocationInWindow(position)
++                val left = position[0] - origin[0]
++                val top = position[1] - origin[1]
++                val rect = Rect(left, top, left + v.width, top + v.height)
++                // large clickable views are the card itself, not a button
++                val small = v.width.toLong() * v.height < canvas.width().toLong() * canvas.height() / 2
++                if (small && rect.intersect(canvas)) {
++                    result.add(rect)
++                    return
++                }
++            }
++            if (v is ViewGroup) for (i in 0 until v.childCount) visit(v.getChildAt(i))
++        }
++        visit(view.rootView)
++        return result
++    }
++
++    private fun onActivityTouch(event: MotionEvent) {
++        if (!view.isShown) return
++        val origin = IntArray(2).also { view.getLocationInWindow(it) }
++        val x = (event.x - origin[0]).toInt()
++        val y = (event.y - origin[1]).toInt()
++        val penOnCanvas = event.isPen() && limit.contains(x, y) && excluded.none { it.contains(x, y) }
++        // a palm resting on the screen mid-stroke must not interrupt the ink
++        if (!penOnCanvas) {
++            if (!penDown) refresh()
++        } else if (paused) {
++            // don't switch to firmware ink halfway through a stroke Android is already drawing
++            view.removeCallbacks(resume)
++            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
++                view.postDelayed(resume, REFRESH_MS)
++            }
++        }
++    }
++
++    private fun attach() {
++        view.viewTreeObserver.addOnPreDrawListener(preDraw)
++        view.viewTreeObserver.addOnWindowFocusChangeListener(focus)
++        instances.add(this)
++    }
++
++    private fun detach() {
++        view.viewTreeObserver.removeOnPreDrawListener(preDraw)
++        view.viewTreeObserver.removeOnWindowFocusChangeListener(focus)
++        view.removeCallbacks(resume)
++        helper?.closeRawDrawing()
++        helper = null
++        enabled = false
++        paused = false
++        instances.remove(this)
++    }
++
++    companion object {
++        private const val REFRESH_MS = 600L
++        private val instances = mutableSetOf<BooxPen>()
++        private val isBoox = Build.MANUFACTURER.equals("ONYX", ignoreCase = true)
++
++        private fun MotionEvent.isPen() =
++            getToolType(actionIndex) == MotionEvent.TOOL_TYPE_STYLUS ||
++                getToolType(actionIndex) == MotionEvent.TOOL_TYPE_ERASER
++
++        /** @return null on non-Boox devices, which keep the stock behaviour */
++        fun install(view: View, style: () -> Style?, sink: (MotionEvent) -> Unit): BooxPen? {
++            if (!isBoox) return null
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) HiddenApiBypass.addHiddenApiExemptions("")
++            val pen = BooxPen(view, style, sink)
++            view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
++                override fun onViewAttachedToWindow(v: View) = pen.attach()
++                override fun onViewDetachedFromWindow(v: View) = pen.detach()
++            })
++            if (view.isAttachedToWindow) pen.attach()
++            return pen
++        }
++
++        fun onTouch(event: MotionEvent) = instances.forEach { it.onActivityTouch(event) }
++
++        fun onKey() = instances.forEach { it.refresh() }
++    }
++}
+diff --git a/AnkiDroid/src/main/java/com/ichi2/anki/Whiteboard.kt b/AnkiDroid/src/main/java/com/ichi2/anki/Whiteboard.kt
+index c0b8329..ab8e8dd 100644
+--- a/AnkiDroid/src/main/java/com/ichi2/anki/Whiteboard.kt
++++ b/AnkiDroid/src/main/java/com/ichi2/anki/Whiteboard.kt
+@@ -99,7 +99,10 @@ class Whiteboard(
+      * @param event The motion event.
+      * @return True if the event was handled, false otherwise
+      */
+-    fun handleTouchEvent(event: MotionEvent): Boolean = handleDrawEvent(event) || handleMultiTouchEvent(event)
++    fun handleTouchEvent(event: MotionEvent): Boolean =
++        booxPen?.consumes(event) == true || handleDrawEvent(event) || handleMultiTouchEvent(event)
++
++    private var booxPen: BooxPen? = null
+ 
+     /**
+      * Handle motion events to draw using the touch screen. Only simple touch events are processed,
+@@ -616,5 +619,11 @@ class Whiteboard(
+         activity.findViewById<View>(R.id.stroke_width).apply {
+             setOnClickListener { view: View -> onClick(view) }
+         }
++        booxPen =
++            BooxPen.install(
++                this,
++                style = { if (reviewerEraserModeIsToggledOn) null else BooxPen.Style(paint.color, paint.strokeWidth) },
++                sink = { handleTouchEvent(it) },
++            )
+     }
+ }
+diff --git a/AnkiDroid/src/main/java/com/ichi2/anki/ui/windows/reviewer/whiteboard/WhiteboardView.kt b/AnkiDroid/src/main/java/com/ichi2/anki/ui/windows/reviewer/whiteboard/WhiteboardView.kt
+index 5f8bc8b..434e22c 100644
+--- a/AnkiDroid/src/main/java/com/ichi2/anki/ui/windows/reviewer/whiteboard/WhiteboardView.kt
++++ b/AnkiDroid/src/main/java/com/ichi2/anki/ui/windows/reviewer/whiteboard/WhiteboardView.kt
+@@ -15,6 +15,7 @@ import android.view.MotionEvent
+ import android.view.View
+ import android.view.ViewConfiguration
+ import androidx.core.graphics.createBitmap
++import com.ichi2.anki.BooxPen
+ import com.ichi2.anki.R
+ import com.ichi2.anki.ui.windows.reviewer.whiteboard.SmoothPath.Companion.drawPath
+ import timber.log.Timber
+@@ -85,6 +86,15 @@ class WhiteboardView : View {
+             touchSlop = ViewConfiguration.get(context).scaledTouchSlop,
+         )
+ 
++    private val booxPen =
++        BooxPen.install(
++            this,
++            style = {
++                (activeTool as? WhiteboardTool.Brush)?.let { BooxPen.Style(it.color, it.width) }
++            },
++            sink = { onTouchEvent(it) },
++        )
++
+     fun setOnMultiTouchListener(listener: OnMultiTouchListener) {
+         multiTouchDetector.setOnMultiTouchListener(listener)
+     }
+@@ -148,6 +158,8 @@ class WhiteboardView : View {
+             return false
+         }
+ 
++        if (booxPen?.consumes(event) == true) return true
++
+         val touchX = event.x
+         val touchY = event.y
+ 
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index 10f14d4..ebdbe15 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -29,6 +29,10 @@ dependencyResolutionManagement {
+         google()
+         mavenCentral()
+         maven(url = "https://jitpack.io")
++        maven {
++            url = uri("https://repo.boox.com/repository/maven-public/")
++            content { includeGroup("com.onyx.android.sdk") }
++        }
+     }
+ }
+ 
